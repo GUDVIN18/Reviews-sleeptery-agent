@@ -1,0 +1,7 @@
+*
+!app/
+!main.py
+!history.py
+!pyproject.toml
+!uv.lock
+**/__pycache__/
