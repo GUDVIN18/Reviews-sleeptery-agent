@@ -17,8 +17,23 @@ async def main():
         with target.open(encoding="utf-8-sig", newline="") as f:
             completed = {row[0]: row for row in list(csv.reader(f, delimiter=";"))[1:] if row[3]}
     recent = []
+    positives = []
+    gates = [asyncio.Event() for _ in range(len(rows) + 1)]
+    gates[0].set()
 
-    async def generate(row):
+    async def ordered(i, row):
+        try:
+            result = await generate(row, gates[i])
+            await gates[i].wait()
+            if result[3]:
+                recent.append(result[3])
+                if int(result[8]) >= 4:
+                    positives.append(result[3])
+            return result
+        finally:
+            gates[i + 1].set()
+
+    async def generate(row, gate):
         uid = row["uuid"]
         if uid in completed:
             return completed[uid]
@@ -33,8 +48,7 @@ async def main():
             date=row["дата"],
         )
         try:
-            a = await agent.run(data, uid, recent)
-            recent.append(a.reply)
+            a = await agent.run(data, uid, recent, positives=positives, wait_for=gate)
             answer = [
                 a.reply,
                 ", ".join(a.flags),
@@ -55,7 +69,9 @@ async def main():
 
     result = []
     for i in range(0, len(rows), 8):
-        result.extend(await asyncio.gather(*(generate(r) for r in rows[i : i + 8])))
+        result.extend(
+            await asyncio.gather(*(ordered(k, r) for k, r in enumerate(rows[i : i + 8], i)))
+        )
         temp = target.with_suffix(".tmp")
         with temp.open("w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f, delimiter=";")

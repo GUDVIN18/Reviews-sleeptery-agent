@@ -11,7 +11,9 @@ def words(text):
 
 class SkillsManager:
     def __init__(self):
-        self.pack = json.loads((BASE_DIR / "brand_voice.json").read_text("utf-8-sig"))
+        self.pack = json.loads(
+            (BASE_DIR / "brand_voice.json").read_text("utf-8-sig").replace("Sleep.AI", "SleepAI")
+        )
         self.questions = json.loads((BASE_DIR / "questions.json").read_text())
         self.style = (BASE_DIR / "style.md").read_text()
 

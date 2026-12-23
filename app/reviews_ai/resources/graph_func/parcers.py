@@ -30,13 +30,21 @@ def ending(text):
     return re.split(r"(?<=[.!?])\s+", text.strip().lower())[-1]
 
 
-def autocheck(data, reply, rules, recent):
+def autocheck(data, reply, rules, recent, positives=()):
     errors = []
     for rule in rules:
         pattern = rule["regex"]
         name = rule["name"]
         if not pattern:
             continue
+        if name == "возврат в позитиве" and data.rating not in (4, 5):
+            continue
+        if name in ("частота SleepAI", "частота Sleep.AI"):
+            pattern = r"Sleep[.]?AI|турнир"
+            if data.rating not in (4, 5) or not any(
+                re.search(pattern, t, re.IGNORECASE) for t in positives[-2:]
+            ):
+                continue
         value = reply
         if name == "температура тела":
             value = re.sub("не температуру тела", "", value, flags=re.IGNORECASE)

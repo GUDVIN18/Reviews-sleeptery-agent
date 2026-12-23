@@ -93,6 +93,15 @@ class Storage:
         )
         return self.db.execute("SELECT * FROM sources WHERE name=%s", (name,)).fetchone()
 
+    def recent_positive(self, exclude_id):
+        rows = self.db.execute(
+            """SELECT coalesce(final,draft) AS reply FROM items
+            WHERE rating IN (4,5) AND draft IS NOT NULL AND status != 'skipped' AND id != %s
+            ORDER BY id DESC LIMIT 2""",
+            (exclude_id,),
+        )
+        return [row["reply"] for row in rows]
+
     def recent(self):
         rows = self.db.execute(
             "SELECT coalesce(final,draft) AS reply FROM items WHERE draft IS NOT NULL ORDER BY id DESC LIMIT 10"

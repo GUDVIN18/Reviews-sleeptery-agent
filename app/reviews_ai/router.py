@@ -1,8 +1,10 @@
 import asyncio
+import re
+from html import escape
 from uuid import uuid4
 
 from aiogram import F, Router
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
 from app.include.config import config
 from app.include.logging_config import logger as log
@@ -82,7 +84,11 @@ class ReviewRouter:
         async with self.lock:
             data = UploadReviewsAi.model_validate_json(row["payload"])
             answer = await self.agent.run(
-                data, str(uuid4()), self.storage.recent(), row["draft"] or ""
+                data,
+                str(uuid4()),
+                self.storage.recent(),
+                row["draft"] or "",
+                positives=self.storage.recent_positive(row["id"]),
             )
             flags = answer.flags + answer.errors
             if self.storage.duplicate(row):
@@ -101,10 +107,25 @@ class ReviewRouter:
     async def edit(self, message):
         if message.sender_chat or not await self.allowed(message.chat.id, message.from_user):
             return
-        row = self.storage.db.execute(
-            "SELECT * FROM items WHERE status='draft' AND message_id=%s",
-            (message.reply_to_message.message_id,),
-        ).fetchone()
+        parent = message.reply_to_message
+        match = re.match(
+            r"^✏️ Правка #(\d+) · версия (\d+) · (\d+)\n", getattr(parent, "text", "") or ""
+        )
+        if match and parent.from_user and parent.from_user.id == self.bot.id:
+            uid, version, author = map(int, match.groups())
+            if author != message.from_user.id:
+                return
+            row = self.storage.get(uid)
+            if not row or row["status"] != "draft" or row["version"] != version:
+                await self.send(
+                    f"#{uid} Карточка изменилась. Правка не сохранена. Нажмите «Править» ещё раз."
+                )
+                return
+        else:
+            row = self.storage.db.execute(
+                "SELECT * FROM items WHERE status='draft' AND message_id=%s",
+                (parent.message_id,),
+            ).fetchone()
         if not row:
             return
         text = normalize_brand(message.text.strip())
@@ -119,17 +140,41 @@ class ReviewRouter:
             return
         action, uid, version = query.data.split(":")
         row = self.storage.get(int(uid))
-        if (
-            not row
-            or row["status"] != "draft"
-            or row["message_id"] != query.message.message_id
-            or row["version"] != int(version)
-            or uid in self.busy
-        ):
-            await query.answer("Карточка устарела или уже обрабатывается.")
+        if not row:
+            await query.answer("Карточка не найдена в базе этого бота.", show_alert=True)
             return
+        if row["status"] != "draft":
+            reason = {
+                "published": "Ответ уже опубликован.",
+                "approved": "Ответ отправляется.",
+                "skipped": "Карточку пропустили.",
+                "error": "Проверьте результат отправки на площадке.",
+            }
+            await query.answer(
+                reason.get(row["status"], "Черновик ещё готовится."), show_alert=True
+            )
+            return
+        if uid in self.busy:
+            await query.answer("Идёт обработка. Повторите через несколько секунд.")
+            return
+        stale = row["message_id"] != query.message.message_id or row["version"] != int(version)
         if action == "edit":
-            await query.answer("Ответьте на эту карточку новым текстом.", show_alert=True)
+            await query.answer()
+            user = query.from_user.id
+            note = "Карточка обновлена. " if stale else ""
+            reply = row["final"] or row["draft"]
+            await self.send(
+                f"✏️ Правка #{uid} · версия {row['version']} · {user}\n"
+                f'{note}<a href="tg://user?id={user}">Ответьте</a> на это сообщение полным текстом.\n'
+                f"{escape(row['product'][:180])}\nАктуальный ответ:\n{escape(reply)}",
+                parse_mode="HTML",
+                reply_markup=ForceReply(
+                    selective=True, input_field_placeholder="Введите новый текст ответа"
+                ),
+            )
+            return
+        if stale:
+            await query.answer("Есть более новая версия. Используйте последнюю карточку.")
             return
         self.busy.add(uid)
         try:

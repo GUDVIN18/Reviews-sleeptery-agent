@@ -144,3 +144,28 @@ class ReviewTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.db.update(row, status="skipped"), 0)
         await scheduler.daily()
         self.assertIn("ждут: 1", self.bot.send_message.await_args.args[1])
+
+    async def test_edit_prompt(self):
+        self.bot.id = 900
+        self.q.data = "edit:1:0"
+        self.q.message.message_id = 40
+        await self.service.callback(self.q)
+        prompt = self.bot.send_message.await_args
+        self.assertTrue(prompt.kwargs["reply_markup"].force_reply)
+        self.assertIn("Ответ", prompt.args[1])
+        message = Obj(
+            chat=self.q.message.chat,
+            sender_chat=None,
+            from_user=Obj(id=21, is_bot=False),
+            text="Новый ответ",
+            reply_to_message=Obj(message_id=50, from_user=Obj(id=900), text=prompt.args[1]),
+        )
+        await self.service.edit(message)
+        self.assertIsNone(self.db.get(1)["final"])
+        message.from_user = self.q.from_user
+        await self.service.edit(message)
+        self.assertEqual(self.db.get(1)["final"], "Новый ответ")
+        message.text = "Поздняя правка"
+        await self.service.edit(message)
+        self.assertEqual(self.db.get(1)["final"], "Новый ответ")
+        self.api.publish.assert_not_awaited()

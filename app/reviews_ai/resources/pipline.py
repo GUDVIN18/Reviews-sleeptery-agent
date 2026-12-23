@@ -41,7 +41,13 @@ class ReviewsAiAgent(ReviewsAiTools):
         return self.agent
 
     async def run(
-        self, data: UploadReviewsAi, thread_id: str, recent=(), previous=""
+        self,
+        data: UploadReviewsAi,
+        thread_id: str,
+        recent=(),
+        previous="",
+        positives=(),
+        wait_for=None,
     ) -> AgentState:
         skills = SkillsManager()
         system = (
@@ -71,7 +77,9 @@ class ReviewsAiAgent(ReviewsAiTools):
             answer = ReviewsAiAgentResponse.model_validate(result["structured_response"])
             answer.reply = normalize_brand(answer.reply)
             flags.extend(route(data, answer))
-            errors = autocheck(data, answer.reply, skills.pack["autocheck"], recent)
+            if wait_for is not None:
+                await wait_for.wait()
+            errors = autocheck(data, answer.reply, skills.pack["autocheck"], recent, positives)
             if not errors:
                 break
             request += "\nИсправь этот ответ: " + answer.reply + "\nОшибки: " + ", ".join(errors)
