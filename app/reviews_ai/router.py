@@ -32,6 +32,8 @@ def card(row):
         )
 
     buttons = [[button("publish", "✅ Опубликовать"), button("skip", "⏭ Пропустить")]]
+    if not reply:
+        buttons = [[button("skip", "⏭ Пропустить")]]
     if not row["final"]:
         buttons.append([button("edit", "✏️ Править"), button("again", "🔄 Другой вариант")])
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -195,6 +197,8 @@ class ReviewRouter:
     async def publish(self, row, user_id):
         uid = row["id"]
         text = normalize_brand(row["final"] or row["draft"])
+        if not text.strip():
+            return
         api = self.apis[row["platform"]]
         data = UploadReviewsAi.model_validate_json(row["payload"])
         try:

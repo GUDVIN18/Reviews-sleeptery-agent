@@ -31,12 +31,34 @@ def ending(text):
 
 
 def autocheck(data, reply, rules, recent, positives=()):
+    if not reply:
+        return []
     errors = []
+    for detail in (
+        r"2[,.]9\s*(?:грамм|г\b)",
+        "сядет как родное",
+        "пусть радует вас обоих",
+        "промокод",
+    ):
+        if re.search(detail, reply, re.I) and any(re.search(detail, t, re.I) for t in recent[-4:]):
+            errors.append("повтор детали: " + re.search(detail, reply, re.I).group())
+    if (
+        data.kind == "отзыв"
+        and re.search("промокод", reply, re.I)
+        and not re.search("набор|примерк|размеромер", data.product, re.I)
+    ):
+        errors.append("промокод допустим только для набора")
+
     for rule in rules:
         pattern = rule["regex"]
         name = rule["name"]
         if not pattern:
             continue
+        if name == "дежурная концовка":
+            if data.rating not in (4, 5) or not any(
+                re.search(pattern, t, re.I) for t in positives[-4:]
+            ):
+                continue
         if name == "возврат в позитиве" and data.rating not in (4, 5):
             continue
         if name in ("частота SleepAI", "частота Sleep.AI"):

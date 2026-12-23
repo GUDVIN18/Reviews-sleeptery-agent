@@ -15,7 +15,11 @@ async def main():
     completed = {}
     if target.exists():
         with target.open(encoding="utf-8-sig", newline="") as f:
-            completed = {row[0]: row for row in list(csv.reader(f, delimiter=";"))[1:] if row[3]}
+            completed = {
+                row[0]: row
+                for row in list(csv.reader(f, delimiter=";"))[1:]
+                if row[3] or "ПРОПУСК" in row[4]
+            }
     recent = []
     positives = []
     gates = [asyncio.Event() for _ in range(len(rows) + 1)]
@@ -91,7 +95,7 @@ async def main():
             )
             w.writerows(result)
         temp.replace(target)
-    if any(not r[3] for r in result):
+    if any(not r[3] and "ПРОПУСК" not in r[4] for r in result):
         sys.exit(1)
 
 

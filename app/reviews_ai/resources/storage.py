@@ -97,7 +97,7 @@ class Storage:
         rows = self.db.execute(
             """SELECT coalesce(final,draft) AS reply FROM items
             WHERE rating IN (4,5) AND draft IS NOT NULL AND status != 'skipped' AND id != %s
-            ORDER BY id DESC LIMIT 2""",
+            ORDER BY id DESC LIMIT 4""",
             (exclude_id,),
         )
         return [row["reply"] for row in rows]

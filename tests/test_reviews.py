@@ -169,3 +169,27 @@ class ReviewTests(IsolatedAsyncioTestCase):
         await self.service.edit(message)
         self.assertEqual(self.db.get(1)["final"], "Новый ответ")
         self.api.publish.assert_not_awaited()
+
+    def test_skip_draft_has_no_publish_action(self):
+        skipped = ReviewsAiAgentResponse(
+            reply="", flags=["ПРОПУСК"], category="other", confidence=1
+        )
+        with self.assertRaises(ValueError):
+            ReviewsAiAgentResponse(reply="", flags=[], category="other", confidence=1)
+        self.db.update(self.db.get(1), draft=skipped.reply, flags="ПРОПУСК")
+        buttons = card(self.db.get(1))[1].inline_keyboard
+        self.assertFalse(
+            any(b.callback_data.startswith("publish:") for row in buttons for b in row)
+        )
+
+    def test_brand_pack_three(self):
+        manager = SkillsManager()
+        rules = manager.pack["autocheck"]
+        self.assertNotIn("«SleepAI», с точкой", manager.context(self.item))
+        self.assertFalse(autocheck(self.item, "Советы SleepAI.", rules, []))
+        self.assertTrue(autocheck(self.item, "Спасибо 你", rules, []))
+        phrase = "Когда накопится статистика, загляните в приложение."
+        self.assertFalse(autocheck(self.item, phrase, rules, []))
+        self.assertTrue(autocheck(self.item, phrase, rules, [], [phrase, "а", "б", "в"]))
+        self.assertFalse(autocheck(self.item, phrase, rules, [], [phrase, "а", "б", "в", "г"]))
+        self.assertTrue(autocheck(self.item, "Вес 2,9 г.", rules, ["2,9 грамма"]))
