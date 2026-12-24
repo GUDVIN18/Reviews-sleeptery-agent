@@ -4,12 +4,21 @@ from html import escape
 from uuid import uuid4
 
 from aiogram import F, Router
-from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from aiogram.filters import Command
+from aiogram.types import (
+    BufferedInputFile,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+)
 
 from app.include.config import config
 from app.include.logging_config import logger as log
 
-from .resources.graph_func.parcers import normalize_brand
+from .resources.graph_func.parcers import has_foreign, normalize_brand
+from .resources.marketplace_api import delayed
+from .resources.reports import export_reviews
 from .resources.schemas.reviewsai import UploadReviewsAi
 from .resources.storage import now
 
@@ -18,11 +27,15 @@ CHAT = config.TELEGRAM_CHAT_ID
 
 def card(row):
     item = UploadReviewsAi.model_validate_json(row["payload"])
-    flags = row["flags"] or "нет"
-    title = "🔴 Проверить: " + flags[:220] if row["flags"] else "🟢"
+    flags = ", ".join(filter(None, [row["flags"], row["errors"]])) or "нет"
+    title = "🔴 Проверить: " + flags[:220] if flags != "нет" else "🟢"
     stars = "⭐" * (item.rating or 0)
     media = " 📷 есть фото/видео" if item.media else ""
     reply = row["final"] or row["draft"]
+    if item.chat_only:
+        title = "🔴 написать покупателю в чат"
+    elif has_foreign(reply):
+        title = "🔴 Публикация заблокирована. Исправьте иероглифы"
     label = "Финальный текст" if row["final"] else "Черновик"
     text = f"{title}\n{item.platform} · {stars} {item.kind} #{row['id']} · {item.date[:10]}\n{item.product[:220]}\n«{(item.text[:850] + '…' if len(item.text) > 850 else item.text)}»{media}\n—\n{label}:\n«{reply}»\nФлаги: {flags[:250]}"
 
@@ -32,9 +45,9 @@ def card(row):
         )
 
     buttons = [[button("publish", "✅ Опубликовать"), button("skip", "⏭ Пропустить")]]
-    if not reply:
+    if not reply or item.chat_only or has_foreign(reply):
         buttons = [[button("skip", "⏭ Пропустить")]]
-    if not row["final"]:
+    if not row["final"] and not item.chat_only:
         buttons.append([button("edit", "✏️ Править"), button("again", "🔄 Другой вариант")])
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -48,6 +61,13 @@ class ReviewRouter:
         self.router = Router()
         self.router.callback_query.register(
             self.callback, F.data.regexp(r"^(publish|skip|again|edit):\d+:\d+$")
+        )
+        self.router.message.register(self.export, F.chat.id == CHAT, Command("export"))
+        self.router.message.register(self.waiting, F.chat.id == CHAT, Command("waiting", "pending"))
+        self.router.message.register(
+            self.waiting,
+            F.chat.id == CHAT,
+            F.text.regexp(r"(?i)^покажи,?\s+как(?:ой|ие)\s+жд[её]т?у?т?[?.! ]*$"),
         )
         self.router.message.register(self.edit, F.chat.id == CHAT, F.reply_to_message, F.text)
         self.busy = set()
@@ -69,6 +89,35 @@ class ReviewRouter:
             getattr(member, "is_member", False)
         )
 
+    async def waiting(self, message):
+        if not await self.allowed(message.chat.id, message.from_user):
+            return
+        rows = self.storage.db.execute(
+            "SELECT * FROM items WHERE status IN ('draft','error','new','approved') ORDER BY id"
+        ).fetchall()
+        if not rows:
+            await self.send("Нет ожидающих обращений.")
+        for row in rows:
+            await self.send(
+                f"#{row['id']} · {row['platform']} · {row['kind']} · {row['product'][:160]}\n{row['text'][:240]}",
+                reply_to_message_id=row["message_id"],
+                allow_sending_without_reply=True,
+            )
+
+    async def export(self, message, command):
+        if not await self.allowed(message.chat.id, message.from_user):
+            return
+        arg = (command.args or "7").strip()
+        if not re.fullmatch(r"[0-9]{1,4}", arg) or not 1 <= int(arg) <= 3650:
+            await self.send("Укажите от 1 до 3650 дней, например /export 7")
+            return
+        await self.bot.send_document(
+            CHAT,
+            BufferedInputFile(
+                export_reviews(self.storage.db, int(arg)), filename=f"reviews-{arg}.csv"
+            ),
+        )
+
     async def deliver(self, row):
         if len(row["text"]) > 850:
             for i in range(0, len(row["text"]), 3500):
@@ -82,7 +131,7 @@ class ReviewRouter:
             (message.message_id, row["id"], row["version"]),
         )
 
-    async def generate(self, row):
+    async def generate(self, row, actor=None):
         async with self.lock:
             data = UploadReviewsAi.model_validate_json(row["payload"])
             answer = await self.agent.run(
@@ -92,7 +141,9 @@ class ReviewRouter:
                 row["draft"] or "",
                 positives=self.storage.recent_positive(row["id"]),
             )
-            flags = answer.flags + answer.errors
+            flags = list(answer.flags)
+            if data.chat_only:
+                flags.append("написать покупателю в чат")
             if self.storage.duplicate(row):
                 flags.append("дословный дубль")
             if self.storage.update(
@@ -100,6 +151,8 @@ class ReviewRouter:
                 status="draft",
                 draft=answer.reply,
                 flags=", ".join(flags),
+                errors=", ".join(answer.errors),
+                **({"action": "again", "actor": actor} if actor else {}),
                 final=None,
                 message_id=None,
                 attempts=0,
@@ -131,10 +184,15 @@ class ReviewRouter:
         if not row:
             return
         text = normalize_brand(message.text.strip())
+        if has_foreign(text):
+            await self.send("Иероглифы запрещены. Исправьте текст и повторите правку.")
+            return
         if not 2 <= len(text) <= 2000:
             await self.send("Для правки нужно от 2 до 2000 символов.")
             return
-        if self.storage.update(row, final=text, message_id=None):
+        if self.storage.update(
+            row, final=text, message_id=None, action="edit", actor=message.from_user.id
+        ):
             await self.deliver(self.storage.get(row["id"]))
 
     async def callback(self, query):
@@ -182,11 +240,13 @@ class ReviewRouter:
         try:
             await query.answer()
             if action == "skip":
-                if self.storage.update(row, status="skipped"):
+                if self.storage.update(
+                    row, status="skipped", action="skip", actor=query.from_user.id
+                ):
                     await self.send(f"#{uid} Пропущено")
             elif action == "again":
                 try:
-                    await self.generate(row)
+                    await self.generate(row, query.from_user.id)
                 except Exception:
                     await self.send(f"#{uid} Не удалось подготовить новый вариант.")
             else:
@@ -197,12 +257,25 @@ class ReviewRouter:
     async def publish(self, row, user_id):
         uid = row["id"]
         text = normalize_brand(row["final"] or row["draft"])
-        if not text.strip():
+        if not text.strip() or has_foreign(text):
             return
         api = self.apis[row["platform"]]
         data = UploadReviewsAi.model_validate_json(row["payload"])
+        if data.chat_only or (data.platform == "Ozon" and delayed({"id": data.external_id})):
+            await self.send(f"#{uid} 🔴 написать покупателю в чат")
+            return
         try:
             pending = await api.unanswered(data)
+            if data.chat_only:
+                if self.storage.update(
+                    row, payload=data.model_dump_json(), flags="написать покупателю в чат"
+                ):
+                    current = self.storage.get(uid)
+                    body, keyboard = card(current)
+                    await self.bot.edit_message_text(
+                        body, chat_id=CHAT, message_id=row["message_id"], reply_markup=keyboard
+                    )
+                return
         except Exception as exc:
             await self.report(
                 row["platform"],
@@ -215,7 +288,12 @@ class ReviewRouter:
                 await self.send(f"#{uid} Ответ уже есть или обращение закрыто.")
             return
         if row["status"] != "draft" or not self.storage.update(
-            row, status="approved", approved_by=user_id, final=text
+            row,
+            status="approved",
+            approved_by=user_id,
+            final=text,
+            actor=user_id,
+            action="edit" if row["draft"] != text else "publish",
         ):
             return
         approved = self.storage.get(uid)
@@ -237,7 +315,15 @@ class ReviewRouter:
             published_at=now().isoformat(),
             remote_id=str(remote),
         )
-        await self.send(f"#{uid} Опубликовано ✅")
+        try:
+            await self.bot.edit_message_text(
+                f"#{uid} Опубликовано ✅\n{text}",
+                chat_id=CHAT,
+                message_id=row["message_id"],
+                reply_markup=None,
+            )
+        except Exception:
+            await self.send(f"#{uid} Опубликовано ✅")
 
     async def report(self, name, exc, message=""):
         status = getattr(exc, "status", None)

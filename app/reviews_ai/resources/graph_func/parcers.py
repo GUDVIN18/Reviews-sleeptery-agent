@@ -20,6 +20,8 @@ def route(data, answer):
         flags.append("1–3 звезды")
     if answer.confidence < 0.7:
         flags.append("низкая уверенность")
+    if data.rating in (4, 5):
+        return list(dict.fromkeys(flags))
     for name, pattern in TOPICS.items():
         if re.search(pattern, data.text, re.IGNORECASE):
             flags.append(name)
@@ -33,7 +35,11 @@ def ending(text):
 def autocheck(data, reply, rules, recent, positives=()):
     if not reply:
         return []
+    reply = normalize_brand(reply)
     errors = []
+    if has_foreign(reply):
+        errors.append("чужие символы")
+
     for detail in (
         r"2[,.]9\s*(?:грамм|г\b)",
         "сядет как родное",
@@ -54,9 +60,17 @@ def autocheck(data, reply, rules, recent, positives=()):
         name = rule["name"]
         if not pattern:
             continue
+        if name in ("SleepAI", "чужие символы"):
+            continue
+        if name == "промокод без условия" and re.search(
+            r"\bна\s+(?:официальном\s+)?сайте\b", reply, re.I
+        ):
+            continue
+        if name == "«нашем сайте»":
+            pattern = r"нашем\s+(?:официальном\s+)?сайте"
         if name == "дежурная концовка":
             if data.rating not in (4, 5) or not any(
-                re.search(pattern, t, re.I) for t in positives[-4:]
+                re.search(pattern, t, re.I) for t in positives[-5:]
             ):
                 continue
         if name == "возврат в позитиве" and data.rating not in (4, 5):
@@ -79,7 +93,7 @@ def autocheck(data, reply, rules, recent, positives=()):
             )
         if re.search(pattern, value, re.IGNORECASE):
             errors.append(name + " → " + rule["action"])
-    limit = 700 if not data.rating else 900 if data.rating <= 3 else 450
+    limit = reply_limit(data)
     if len(reply) > limit:
         errors.append(f"длина более {limit}")
     if ending(reply) in [ending(t) for t in recent[-10:]]:
@@ -88,4 +102,17 @@ def autocheck(data, reply, rules, recent, positives=()):
 
 
 def normalize_brand(text: str) -> str:
-    return re.sub(r"\bsleep[ .\u00a0‐‑–—-]*ai\b", "SleepAI", text, flags=re.IGNORECASE)
+    return re.sub(r"\bsleep[ .\u00a0‐‑–—-]*ai\b", "Sleep.AI", text, flags=re.IGNORECASE)
+
+
+def has_foreign(text):
+    return bool(
+        re.search(
+            r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U000323af]",
+            text,
+        )
+    )
+
+
+def reply_limit(data):
+    return 700 if not data.rating else 900 if data.rating <= 3 else 450

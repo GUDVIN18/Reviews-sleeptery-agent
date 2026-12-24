@@ -30,6 +30,10 @@ class Storage:
                     published_at TIMESTAMPTZ, remote_id TEXT, message_id BIGINT UNIQUE,
                     version INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(platform,kind,external_id));
+                ALTER TABLE items ADD COLUMN IF NOT EXISTS errors TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS action TEXT,
+                    ADD COLUMN IF NOT EXISTS actor BIGINT,
+                    ADD COLUMN IF NOT EXISTS acted_at TIMESTAMPTZ;
                 CREATE TABLE IF NOT EXISTS sources(
                     name TEXT PRIMARY KEY, since TIMESTAMPTZ NOT NULL, failures INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS notices(name TEXT PRIMARY KEY);
@@ -58,6 +62,11 @@ class Storage:
         return self._db
 
     def add(self, item: UploadReviewsAi):
+        if self.db.execute(
+            "SELECT 1 FROM items WHERE platform=%s AND kind=%s AND external_id=%s",
+            (item.platform, item.kind, item.external_id),
+        ).fetchone():
+            return 0
         return self.db.execute(
             """INSERT INTO items
         (platform,kind,external_id,product,rating,text,date,payload,created)
@@ -79,6 +88,8 @@ class Storage:
         return self.db.execute("SELECT * FROM items WHERE id=%s", (uid,)).fetchone()
 
     def update(self, row, **fields):
+        if "actor" in fields:
+            fields["acted_at"] = now()
         changes = ", ".join(f"{key}=%s" for key in fields)
         return self.db.execute(
             f"""UPDATE items SET {changes},version=version+1
@@ -97,7 +108,7 @@ class Storage:
         rows = self.db.execute(
             """SELECT coalesce(final,draft) AS reply FROM items
             WHERE rating IN (4,5) AND draft IS NOT NULL AND status != 'skipped' AND id != %s
-            ORDER BY id DESC LIMIT 4""",
+            ORDER BY id DESC LIMIT 5""",
             (exclude_id,),
         )
         return [row["reply"] for row in rows]

@@ -11,15 +11,9 @@ def words(text):
 
 class SkillsManager:
     def __init__(self):
-        self.pack = json.loads(
-            (BASE_DIR / "brand_voice.json").read_text("utf-8-sig").replace("Sleep.AI", "SleepAI")
-        )
-        self.pack["system_prompt"] = self.pack["system_prompt"].replace(
-            "«SleepAI», с точкой", "«SleepAI», без точки"
-        )
-        self.pack["autocheck"] = [r for r in self.pack["autocheck"] if r["name"] != "SleepAI"]
-        self.questions = json.loads((BASE_DIR / "questions.json").read_text())
-        self.style = (BASE_DIR / "style.md").read_text()
+        self.pack = json.loads((BASE_DIR / "brand_voice.json").read_text("utf-8-sig"))
+        self.questions = json.loads((BASE_DIR / "questions.json").read_text("utf-8-sig"))
+        self.style = (BASE_DIR / "style.md").read_text("utf-8-sig")
 
     def examples(self, text, rating=None):
         pool = self.questions

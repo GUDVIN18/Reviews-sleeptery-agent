@@ -11,8 +11,9 @@ from app.include.config import config
 from app.include.logging_config import logger as log
 from app.reviews_ai.resources.marketplace_api import OzonAPI, YandexAPI
 from app.reviews_ai.resources.pipline import ReviewsAiAgent
+from app.reviews_ai.resources.schemas.reviewsai import UploadReviewsAi
 from app.reviews_ai.resources.storage import ZONE, Storage, now
-from app.reviews_ai.router import ReviewRouter
+from app.reviews_ai.router import CHAT, ReviewRouter, card
 
 
 class Scheduler:
@@ -43,7 +44,52 @@ class Scheduler:
             (since, name),
         )
 
+    async def recover_december(self):
+        # Только для известной группы и конкретных обращений. Не открывать ручные пропуски.
+        if (
+            CHAT != -5387337439
+            or self.db.execute("SELECT 1 FROM notices WHERE name='dec-2026-v17'").fetchone()
+        ):
+            return
+        api = self.service.apis["ЯМ"]
+        result = await api.post(api.feedback, {"feedbackIds": [477447655, 477455598, 477560580]})
+        reviews = result["result"]["feedbacks"]
+        if len(reviews) != 3:
+            raise ValueError("Не все отзывы получены")
+        for review in reviews:
+            uid = review["feedbackId"]
+            if await api.has_answer(uid, True):
+                continue
+            item = await api.make_item(review, "отзыв")
+            self.storage.add(item)
+            if uid == 477455598:
+                self.db.execute("""UPDATE items SET status='new',version=version+1,message_id=NULL,attempts=0
+                    WHERE id=34 AND platform='ЯМ' AND external_id='477455598' AND kind='отзыв'
+                    AND status='skipped' AND version=2 AND action IS NULL AND approved_by IS NULL""")
+        row = self.storage.get(16)
+        if (
+            row
+            and row["external_id"] == "01a2a1de-28c9-7eb9-9274-4d78b1e7ca78"
+            and row["status"] == "draft"
+        ):
+            data = UploadReviewsAi.model_validate_json(row["payload"])
+            data.chat_only = True
+            if not self.storage.update(
+                row, payload=data.model_dump_json(), flags="написать покупателю в чат"
+            ):
+                return
+            updated = self.storage.get(16)
+            text, keyboard = card(updated)
+            await self.service.bot.edit_message_text(
+                text, chat_id=CHAT, message_id=row["message_id"], reply_markup=keyboard
+            )
+        self.db.execute("INSERT INTO notices VALUES('dec-2026-v17') ON CONFLICT DO NOTHING")
+
     async def hourly(self):
+        try:
+            await self.recover_december()
+        except Exception as exc:
+            log.error("Повторный сбор за декабрь: {}", type(exc).__name__)
         for platform in self.service.apis:
             for kind in ("отзыв", "вопрос"):
                 try:
@@ -86,7 +132,7 @@ class Scheduler:
     async def daily(self):
         yesterday = now().date() - timedelta(days=1)
         stats = self.db.execute(
-            """SELECT count(*) FILTER(WHERE created::date=%s) AS new,
+            """SELECT count(*) FILTER(WHERE date::timestamptz::date=%s) AS new,
             count(*) FILTER(WHERE status IN ('new','draft','error','approved')) AS waiting,
             count(*) FILTER(WHERE published_at::date=%s) AS published FROM items""",
             (yesterday, yesterday),

@@ -29,6 +29,13 @@ class MarketplaceAPI:
             return data
 
 
+def delayed(row):
+    # Подтверждённые вручную ограничения, которые Seller API не возвращает.
+    return row.get("publish_delayed_info") is not None or row.get("id") in {
+        "01a2a1de-28c9-7eb9-9274-4d78b1e7ca78",
+    }
+
+
 class OzonAPI(MarketplaceAPI):
     host = "https://api-seller.ozon.ru"
     headers: ClassVar[dict[str, str]] = {
@@ -61,6 +68,9 @@ class OzonAPI(MarketplaceAPI):
             )
             return not result["answers"]
         info = await self.post("/v1/review/info", {"review_id": item.external_id})
+        item.chat_only = item.chat_only or delayed(info)
+        if item.chat_only:
+            return True
         if info["status"] == "PROCESSED":
             return False
         for offset in range(0, info["comments_amount"], 100):
@@ -81,9 +91,9 @@ class OzonAPI(MarketplaceAPI):
         review = kind == "отзыв"
         name = "review" if review else "question"
         body = (
-            {"limit": 100, "status": "UNPROCESSED", "sort_dir": "DESC"}
+            {"limit": 100, "status": "ALL", "sort_dir": "DESC"}
             if review
-            else {"filter": {"status": "UNPROCESSED"}}
+            else {"filter": {"status": "ALL", "date_from": since.isoformat()}}
         )
         while True:
             page = await self.post(f"/v1/{name}/list", body)
@@ -92,9 +102,12 @@ class OzonAPI(MarketplaceAPI):
                     if review:
                         return
                     continue
+                if row["status"] == "PROCESSED" and not delayed(row):
+                    continue
                 sku = str(row["sku"])
                 item = UploadReviewsAi(
                     platform="Ozon",
+                    chat_only=review and delayed(row),
                     kind=kind,
                     external_id=row["id"],
                     sku=sku,
@@ -104,6 +117,9 @@ class OzonAPI(MarketplaceAPI):
                     text=row["text"],
                     media=bool(row.get("photos_amount") or row.get("videos_amount")),
                 )
+                if review and not item.chat_only and not row.get("comments_amount"):
+                    info = await self.post("/v1/review/info", {"review_id": item.external_id})
+                    item.chat_only = delayed(info)
                 if not (
                     row.get("comments_amount") or row.get("answers_count")
                 ) or await self.unanswered(item):
@@ -149,38 +165,25 @@ class YandexAPI(MarketplaceAPI):
 
     async def collect(self, kind, since):
         review = kind == "отзыв"
-        body = {"reactionStatus": "NEED_REACTION"} if review else {"needAnswer": True}
+        body = (
+            {"reactionStatus": "ALL", "dateTimeFrom": since.isoformat()}
+            if review
+            else {"needAnswer": False, "dateFrom": str(since.date())}
+        )
         params = {}
         while True:
             page = (await self.post(self.feedback if review else self.questions, body, **params))[
                 "result"
             ]
             for row in page["feedbacks" if review else "questions"]:
-                if datetime.fromisoformat(row["createdAt"]) < since or not row.get(
-                    "needReaction", True
-                ):
+                if datetime.fromisoformat(row["createdAt"]) < since:
                     continue
-                ids = row["identifiers" if review else "questionIdentifiers"]
-                sku = ids.get("offerId") or ""
-                desc = row.get("description") or {}
-                yield UploadReviewsAi(
-                    platform="ЯМ",
-                    kind=kind,
-                    external_id=str(row["feedbackId"] if review else ids["id"]),
-                    sku=sku,
-                    product=await self.product(sku),
-                    date=row["createdAt"],
-                    rating=row.get("statistics", {}).get("rating"),
-                    text="\n".join(
-                        filter(
-                            None,
-                            [desc.get(k) for k in ("advantages", "disadvantages", "comment")],
-                        )
-                    )
-                    if review
-                    else row["text"],
-                    media=any((row.get("media") or {}).values()),
-                )
+                uid = row["feedbackId"] if review else row["questionIdentifiers"]["id"]
+                if (
+                    not review or row["statistics"]["commentsCount"] or not row["needReaction"]
+                ) and await self.has_answer(uid, review):
+                    continue
+                yield await self.make_item(row, kind)
             token = page.get("paging", {}).get("nextPageToken")
             if not token:
                 return
@@ -188,20 +191,54 @@ class YandexAPI(MarketplaceAPI):
                 raise ValueError("cursor")
             params["page_token"] = token
 
-    async def unanswered(self, item):
-        if item.kind == "отзыв":
-            result = await self.post(self.feedback, {"feedbackIds": [int(item.external_id)]})
-            return any(
-                str(r["feedbackId"]) == item.external_id and r["needReaction"]
-                for r in result["result"]["feedbacks"]
+    async def make_item(self, row, kind):
+        review = kind == "отзыв"
+        ids = row["identifiers" if review else "questionIdentifiers"]
+        sku = ids.get("offerId") or ""
+        desc = row.get("description") or {}
+        return UploadReviewsAi(
+            platform="ЯМ",
+            kind=kind,
+            external_id=str(row["feedbackId"] if review else ids["id"]),
+            sku=sku,
+            product=await self.product(sku),
+            date=row["createdAt"],
+            rating=row.get("statistics", {}).get("rating"),
+            text="\n".join(
+                filter(
+                    None,
+                    [desc.get(k) for k in ("advantages", "disadvantages", "comment")],
+                )
             )
-        result = await self.post(
-            self.questions, {"needAnswer": True, "questionIds": [int(item.external_id)]}
+            if review
+            else row["text"],
+            media=any((row.get("media") or {}).values()),
         )
-        return any(
-            str(r["questionIdentifiers"]["id"]) == item.external_id
-            for r in result["result"]["questions"]
-        )
+
+    async def has_answer(self, uid, review):
+        path = self.feedback + "/comments" if review else self.questions + "/answers"
+        params = {}
+        while True:
+            result = (
+                await self.post(
+                    path, {"feedbackId" if review else "questionId": int(uid)}, **params
+                )
+            )["result"]
+            for entry in result["comments" if review else "answers"]:
+                author = (entry.get("author") or {}).get("type")
+                if author == "BUSINESS" or entry.get("canModify"):
+                    return True
+                if not author:
+                    raise ValueError("Неизвестен автор ответа")
+            token = result.get("paging", {}).get("nextPageToken")
+            if not token:
+                return False
+            if token == params.get("page_token"):
+                raise ValueError("cursor")
+            params["page_token"] = token
+
+    async def unanswered(self, item):
+        return not await self.has_answer(item.external_id, item.kind == "отзыв")
 
     async def publish(self, item, text):
         if item.kind == "отзыв":

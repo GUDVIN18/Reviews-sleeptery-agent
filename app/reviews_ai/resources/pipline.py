@@ -10,7 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 from app.include.logging_config import logger as log
 
 from .graph_func.llm import llm
-from .graph_func.parcers import autocheck, normalize_brand, route
+from .graph_func.parcers import autocheck, has_foreign, normalize_brand, reply_limit, route
 from .graph_func.skill_manager import SkillsManager
 from .graph_func.tools import ReviewsAiTools
 from .schemas.reviewsai import AgentState, ReviewsAiAgentResponse, UploadReviewsAi
@@ -64,7 +64,7 @@ class ReviewsAiAgent(ReviewsAiTools):
             "configurable": {"thread_id": thread_id},
         }
         flags = []
-        for attempt in range(2):
+        for attempt in range(4):
             result = await self.agent.ainvoke(
                 {
                     "messages": [
@@ -80,9 +80,18 @@ class ReviewsAiAgent(ReviewsAiTools):
             if wait_for is not None:
                 await wait_for.wait()
             errors = autocheck(data, answer.reply, skills.pack["autocheck"], recent, positives)
-            if not errors:
+            if not errors or (
+                attempt and (has_foreign(answer.reply) or len(answer.reply) <= reply_limit(data))
+            ):
                 break
+            if len(answer.reply) > reply_limit(data):
+                request += f"\nСократи до {int(reply_limit(data) * 0.8)} знаков. Сохрани смысл. Удали второстепенные детали."
+            if attempt == 3:
+                raise ValueError("Не удалось сократить ответ до лимита")
             request += "\nИсправь этот ответ: " + answer.reply + "\nОшибки: " + ", ".join(errors)
+        if len(answer.reply) > 2000:
+            answer.reply = ""
+            flags.append("ПРОПУСК")
         answer.flags = list(dict.fromkeys(flags))
         log.info("Генерация завершена, попыток {}", attempt + 1)
         return AgentState(

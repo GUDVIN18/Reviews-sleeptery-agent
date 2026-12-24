@@ -13,11 +13,12 @@ class UploadReviewsAi(BaseModel):
     text: str
     date: str
     media: bool = False
+    chat_only: bool = False
 
 
 class ReviewsAiAgentResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    reply: str = Field(max_length=2000)
+    reply: str = Field()
     flags: list[str]
     category: str
     confidence: float = Field(ge=0, le=1)

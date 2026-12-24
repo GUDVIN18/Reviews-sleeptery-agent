@@ -103,7 +103,7 @@ class ReviewTests(IsolatedAsyncioTestCase):
         }
         result = await a.run(self.item, "test")
         self.assertEqual(a.agent.ainvoke.await_count, 2)
-        self.assertIn("давление", result.flags)
+        self.assertNotIn("давление", result.flags)
         self.assertIn("низкая уверенность", result.flags)
         self.assertTrue(result.errors)
 
@@ -126,7 +126,7 @@ class ReviewTests(IsolatedAsyncioTestCase):
 
     def test_brand(self):
         for name in ("Sleep.AI", "sleep-ai", "Sleep AI", "Sleep‑AI", "SleepAI"):
-            self.assertEqual(normalize_brand(f"Советы от {name}."), "Советы от SleepAI.")
+            self.assertEqual(normalize_brand(f"Советы от {name}."), "Советы от Sleep.AI.")
         self.assertEqual(normalize_brand("sleepring-2"), "sleepring-2")
 
     async def test_database(self):
@@ -191,5 +191,78 @@ class ReviewTests(IsolatedAsyncioTestCase):
         phrase = "Когда накопится статистика, загляните в приложение."
         self.assertFalse(autocheck(self.item, phrase, rules, []))
         self.assertTrue(autocheck(self.item, phrase, rules, [], [phrase, "а", "б", "в"]))
-        self.assertFalse(autocheck(self.item, phrase, rules, [], [phrase, "а", "б", "в", "г"]))
+        self.assertFalse(autocheck(self.item, phrase, rules, [], [phrase, "а", "б", "в", "г", "д"]))
         self.assertTrue(autocheck(self.item, "Вес 2,9 г.", rules, ["2,9 грамма"]))
+
+    async def test_blocked(self):
+        row = self.db.get(1)
+        self.db.update(row, draft="Спасибо 你")
+        await self.service.publish(self.db.get(1), 20)
+        self.item.chat_only = True
+        self.db.update(self.db.get(1), draft="Спасибо", payload=self.item.model_dump_json())
+        row = self.db.get(1)
+        self.assertNotIn("publish:", str(card(row)[1]))
+        await self.service.publish(row, 20)
+        self.api.publish.assert_not_awaited()
+
+    async def test_export(self):
+        from app.reviews_ai.resources.reports import export_reviews
+
+        await self.service.callback(self.q)
+        self.bot.edit_message_text.assert_awaited_once()
+        blob = export_reviews(self.db.db, 7)
+        self.assertTrue(blob.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(";publish;Ответ;20;", blob.decode())
+
+    def test_site(self):
+        self.item.product = "Набор"
+        rules = SkillsManager().pack["autocheck"]
+        for word in ["на сайте", "на официальном сайте"]:
+            self.assertFalse(autocheck(self.item, "Промокод действует " + word, rules, []))
+        for word in ["", "на нашем сайте", "на нашем официальном сайте"]:
+            self.assertTrue(autocheck(self.item, "Промокод действует " + word, rules, []))
+
+    async def test_market_comments(self):
+        from app.reviews_ai.resources.marketplace_api import YandexAPI
+
+        api = YandexAPI(None)
+        api.post = AsyncMock(return_value={"result": {"comments": []}})
+        self.item.external_id = "477455598"
+        self.assertTrue(await api.unanswered(self.item))
+        api.post.return_value = {"result": {"comments": [{"author": {"type": "BUSINESS"}}]}}
+        self.assertFalse(await api.unanswered(self.item))
+
+    async def test_shortening(self):
+        agent = await ReviewsAiAgent.create()
+        agent.agent = AsyncMock()
+
+        def result(text):
+            return {
+                "structured_response": ReviewsAiAgentResponse(
+                    reply=text, flags=[], category="other", confidence=1
+                ),
+                "messages": [],
+            }
+
+        agent.agent.ainvoke.side_effect = [
+            result("А" * 520),
+            result("А" * 480),
+            result("Спасибо за отзыв!"),
+        ]
+        answer = await agent.run(self.item, "length")
+        self.assertEqual(agent.agent.ainvoke.await_count, 3)
+        self.assertFalse(answer.errors)
+        self.assertFalse(answer.flags)
+
+    async def test_foreign_retry_once(self):
+        agent = await ReviewsAiAgent.create()
+        agent.agent = AsyncMock()
+        agent.agent.ainvoke.return_value = {
+            "structured_response": ReviewsAiAgentResponse(
+                reply="Спасибо 你", flags=[], category="other", confidence=1
+            ),
+            "messages": [],
+        }
+        answer = await agent.run(self.item, "foreign")
+        self.assertEqual(agent.agent.ainvoke.await_count, 2)
+        self.assertIn("чужие символы", answer.errors)
