@@ -13,3 +13,5 @@ wheels/
 data/
 logs/
 .ruff_cache/
+
+app/reviews_ai/context/learned_facts.md

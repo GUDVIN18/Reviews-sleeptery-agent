@@ -266,3 +266,98 @@ class ReviewTests(IsolatedAsyncioTestCase):
         answer = await agent.run(self.item, "foreign")
         self.assertEqual(agent.agent.ainvoke.await_count, 2)
         self.assertIn("чужие символы", answer.errors)
+
+    async def test_empty_media(self):
+        data = self.item.model_copy(update={"text": "  \n", "media": True, "external_id": "2"})
+        self.db.add(data)
+        self.assertEqual(self.db.get(2)["status"], "skipped")
+        agent = await ReviewsAiAgent.create()
+        agent.agent = AsyncMock()
+        self.assertEqual((await agent.run(data, "empty")).flags, ["ПРОПУСК"])
+        agent.agent.ainvoke.assert_not_awaited()
+        await self.service.deliver(self.db.get(2))
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_external_reply(self):
+        self.api.unanswered.return_value = False
+        await self.service.deliver(self.db.get(1))
+        self.assertEqual(self.db.get(1)["status"], "closed")
+        self.bot.send_message.assert_not_awaited()
+        self.bot.edit_message_reply_markup.assert_awaited_once()
+
+    async def test_owner(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        self.db.update(
+            self.db.get(1),
+            question_for_owner="Какова ширина?",
+            draft="Ширина [мм]",
+            flags="НЕТ_ФАКТА",
+        )
+        current = self.db.get(1)
+        body, buttons = card(current)
+        self.assertIn("❓ Вопрос к Александру: Какова ширина?", body)
+        self.assertNotIn("publish:", str(buttons))
+        await self.service.publish(current, 20)
+        self.service.agent = AsyncMock()
+        self.service.agent.run.return_value = Obj(
+            reply="Ширина 7 мм.", flags=[], errors=[], question_for_owner=None
+        )
+        msg = Obj(
+            chat=self.q.message.chat,
+            sender_chat=None,
+            from_user=self.q.from_user,
+            text="7 мм",
+            reply_to_message=self.q.message,
+        )
+        with (
+            TemporaryDirectory() as t,
+            patch("app.reviews_ai.router.FACTS_PATH", Path(t) / "learned_facts.md") as path,
+        ):
+            await self.service.edit(msg)
+            self.assertIn("7 мм", path.read_text())
+            self.assertIn("7 мм", self.service.agent.run.await_args.kwargs["owner_context"])
+            self.assertIsNone(self.db.get(1)["final"])
+            self.assertEqual(self.db.get(1)["draft"], "Ширина 7 мм.")
+            await self.service.edit(msg)
+            self.assertEqual(path.read_text().count("Какова ширина?"), 1)
+            self.api.publish.assert_not_awaited()
+
+    async def test_history_order(self):
+        for i in range(2, 9):
+            self.db.add(
+                self.item.model_copy(update={"external_id": str(i), "rating": 2 if i == 7 else 5})
+            )
+            self.db.update(self.db.get(i), status="draft", draft=str(i))
+        self.assertEqual(self.db.recent_positive(8), list("23456"))
+        self.assertEqual(self.db.recent_positive(1), list("34568"))
+
+    async def test_repeat(self):
+        a = await ReviewsAiAgent.create()
+        a.agent = AsyncMock()
+        a.agent.ainvoke.return_value = {
+            "structured_response": ReviewsAiAgentResponse(
+                reply="Добрый день. Приятных снов! 😊", flags=[], category="good", confidence=1
+            ),
+            "messages": [],
+        }
+        reply = await a.run(self.item, "test", recent=["Спасибо! Приятных снов."])
+        self.assertEqual(a.agent.ainvoke.await_count, 2)
+        self.assertIn("повтор концовки", reply.errors)
+        self.db.update(self.db.get(1), draft=reply.reply, errors=", ".join(reply.errors))
+        row = self.db.get(1)
+        self.assertNotIn("publish:", str(card(row)[1]))
+        await self.service.publish(row, 20)
+        self.api.publish.assert_not_awaited()
+        for phrase in ("учитывают выступ датчиков", "в своей стихии", "сядет как родное"):
+            self.assertTrue(autocheck(self.item, phrase, [], [], [phrase, "а", "б", "в", "г"]))
+
+    async def test_defect(self):
+        from app.reviews_ai.resources.graph_func.parcers import clean_reply
+
+        answer = ReviewsAiAgentResponse(
+            reply="Здравствуйте! 😢 Поможем.", flags=["БРАК"], category="other", confidence=1
+        )
+        self.assertNotIn("😢", clean_reply(self.item, answer))

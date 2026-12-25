@@ -5,3 +5,5 @@
 !pyproject.toml
 !uv.lock
 **/__pycache__/
+
+app/reviews_ai/context/learned_facts.md

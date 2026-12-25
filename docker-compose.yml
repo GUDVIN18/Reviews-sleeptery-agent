@@ -22,6 +22,6 @@ services:
         condition: service_healthy
     volumes:
       - ./data:/app/data
-      - ./app/reviews_ai/context:/app/app/reviews_ai/context:ro
+      - ./app/reviews_ai/context:/app/app/reviews_ai/context:rw
 volumes:
   pgdata:

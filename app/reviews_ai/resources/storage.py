@@ -6,6 +6,7 @@ from psycopg.rows import dict_row
 
 from app.include.config import config
 
+from .graph_func.parcers import no_text
 from .schemas.reviewsai import UploadReviewsAi
 
 ZONE = ZoneInfo(config.TIMEZONE)
@@ -33,7 +34,12 @@ class Storage:
                 ALTER TABLE items ADD COLUMN IF NOT EXISTS errors TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS action TEXT,
                     ADD COLUMN IF NOT EXISTS actor BIGINT,
-                    ADD COLUMN IF NOT EXISTS acted_at TIMESTAMPTZ;
+                    ADD COLUMN IF NOT EXISTS acted_at TIMESTAMPTZ,
+                    ADD COLUMN IF NOT EXISTS question_for_owner TEXT,
+                    ADD COLUMN IF NOT EXISTS owner_context TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS drafted_at TIMESTAMPTZ;
+                UPDATE items SET status='skipped', flags='ПРОПУСК',version=version+1
+                    WHERE kind='отзыв' AND status IN ('new','draft') AND text !~ '[^[:space:]]';
                 CREATE TABLE IF NOT EXISTS sources(
                     name TEXT PRIMARY KEY, since TIMESTAMPTZ NOT NULL, failures INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS notices(name TEXT PRIMARY KEY);
@@ -67,10 +73,11 @@ class Storage:
             (item.platform, item.kind, item.external_id),
         ).fetchone():
             return 0
+        empty = no_text(item)
         return self.db.execute(
             """INSERT INTO items
-        (platform,kind,external_id,product,rating,text,date,payload,created)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(platform,kind,external_id) DO NOTHING""",
+        (platform,kind,external_id,product,rating,text,date,payload,created,status,flags)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(platform,kind,external_id) DO NOTHING""",
             (
                 item.platform,
                 item.kind,
@@ -81,6 +88,8 @@ class Storage:
                 item.date,
                 item.model_dump_json(),
                 now(),
+                "skipped" if empty else "new",
+                "ПРОПУСК" if empty else None,
             ),
         ).rowcount
 
@@ -105,19 +114,20 @@ class Storage:
         return self.db.execute("SELECT * FROM sources WHERE name=%s", (name,)).fetchone()
 
     def recent_positive(self, exclude_id):
-        rows = self.db.execute(
-            """SELECT coalesce(final,draft) AS reply FROM items
-            WHERE rating IN (4,5) AND draft IS NOT NULL AND status != 'skipped' AND id != %s
-            ORDER BY id DESC LIMIT 5""",
-            (exclude_id,),
-        )
-        return [row["reply"] for row in rows]
+        return self.recent(exclude_id, positive=True)
 
-    def recent(self):
+    def recent(self, exclude_id=0, positive=False):
         rows = self.db.execute(
-            "SELECT coalesce(final,draft) AS reply FROM items WHERE draft IS NOT NULL ORDER BY id DESC LIMIT 10"
-        )
-        return [r["reply"] for r in rows]
+            """
+            SELECT coalesce(final,draft) AS reply FROM items
+            WHERE id!=%s AND status IN ('draft','approved','published')
+            AND coalesce(final,draft,'')!='' AND question_for_owner IS NULL
+            AND (NOT %s OR rating IN (4,5))
+            ORDER BY coalesce(published_at,acted_at,drafted_at,created) DESC,id DESC LIMIT %s
+        """,
+            (exclude_id, positive, 5 if positive else 10),
+        ).fetchall()
+        return [row["reply"] for row in reversed(rows)]
 
     def duplicate(self, row):
         return bool(

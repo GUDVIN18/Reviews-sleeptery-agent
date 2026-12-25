@@ -18,7 +18,7 @@ async def main():
             completed = {
                 row[0]: row
                 for row in list(csv.reader(f, delimiter=";"))[1:]
-                if row[3] or "ПРОПУСК" in row[4]
+                if row[3] or "ПРОПУСК" in row[4] or "НЕТ_ФАКТА" in row[4]
             }
     recent = []
     positives = []
@@ -29,7 +29,7 @@ async def main():
         try:
             result = await generate(row, gates[i])
             await gates[i].wait()
-            if result[3]:
+            if result[3] and "НЕТ_ФАКТА" not in result[4]:
                 recent.append(result[3])
                 if int(result[8]) >= 4:
                     positives.append(result[3])
@@ -95,7 +95,7 @@ async def main():
             )
             w.writerows(result)
         temp.replace(target)
-    if any(not r[3] and "ПРОПУСК" not in r[4] for r in result):
+    if any(not r[3] and "ПРОПУСК" not in r[4] and "НЕТ_ФАКТА" not in r[4] for r in result):
         sys.exit(1)
 
 

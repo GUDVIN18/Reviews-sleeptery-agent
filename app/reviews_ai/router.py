@@ -1,6 +1,7 @@
 import asyncio
 import re
 from html import escape
+from pathlib import Path
 from uuid import uuid4
 
 from aiogram import F, Router
@@ -16,13 +17,30 @@ from aiogram.types import (
 from app.include.config import config
 from app.include.logging_config import logger as log
 
-from .resources.graph_func.parcers import has_foreign, normalize_brand
+from .resources.graph_func.parcers import (
+    has_foreign,
+    no_text,
+    normalize_brand,
+    repeated,
+    unsupported,
+)
 from .resources.marketplace_api import delayed
 from .resources.reports import export_reviews
 from .resources.schemas.reviewsai import UploadReviewsAi
 from .resources.storage import now
 
 CHAT = config.TELEGRAM_CHAT_ID
+FACTS_PATH = Path(__file__).parent / "context" / "learned_facts.md"
+
+
+def blocked(row, reply):
+    return (
+        not reply
+        or row["question_for_owner"]
+        or unsupported(reply)
+        or has_foreign(reply)
+        or (not row["final"] and "повтор" in row["errors"])
+    )
 
 
 def card(row):
@@ -39,13 +57,16 @@ def card(row):
     label = "Финальный текст" if row["final"] else "Черновик"
     text = f"{title}\n{item.platform} · {stars} {item.kind} #{row['id']} · {item.date[:10]}\n{item.product[:220]}\n«{(item.text[:850] + '…' if len(item.text) > 850 else item.text)}»{media}\n—\n{label}:\n«{reply}»\nФлаги: {flags[:250]}"
 
+    if row["question_for_owner"]:
+        text += f"\n❓ Вопрос к Александру: {row['question_for_owner']}"
+
     def button(action, label):
         return InlineKeyboardButton(
             text=label, callback_data=f"{action}:{row['id']}:{row['version']}"
         )
 
     buttons = [[button("publish", "✅ Опубликовать"), button("skip", "⏭ Пропустить")]]
-    if not reply or item.chat_only or has_foreign(reply):
+    if item.chat_only or blocked(row, reply):
         buttons = [[button("skip", "⏭ Пропустить")]]
     if not row["final"] and not item.chat_only:
         buttons.append([button("edit", "✏️ Править"), button("again", "🔄 Другой вариант")])
@@ -89,9 +110,41 @@ class ReviewRouter:
             getattr(member, "is_member", False)
         )
 
+    async def still_open(self, row):
+        data = UploadReviewsAi.model_validate_json(row["payload"])
+        if no_text(data):
+            self.storage.update(row, status="skipped", flags="ПРОПУСК")
+            return False
+        if not await self.apis[data.platform].unanswered(data):
+            if self.storage.update(row, status="closed") and row["message_id"]:
+                try:
+                    await self.bot.edit_message_reply_markup(
+                        chat_id=CHAT, message_id=row["message_id"], reply_markup=None
+                    )
+                except Exception:
+                    log.warning("Не удалось убрать кнопки #{}", row["id"])
+            return False
+        if data.chat_only and not UploadReviewsAi.model_validate_json(row["payload"]).chat_only:
+            self.storage.db.execute(
+                "UPDATE items SET payload=%s WHERE id=%s AND version=%s",
+                (data.model_dump_json(), row["id"], row["version"]),
+            )
+        return True
+
+    async def reconcile(self):
+        rows = self.storage.db.execute(
+            "SELECT * FROM items WHERE status='draft' AND message_id IS NOT NULL ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            try:
+                await self.still_open(row)
+            except Exception as exc:
+                log.warning("Проверка #{}: {}", row["id"], type(exc).__name__)
+
     async def waiting(self, message):
         if not await self.allowed(message.chat.id, message.from_user):
             return
+        await self.reconcile()
         rows = self.storage.db.execute(
             "SELECT * FROM items WHERE status IN ('draft','error','new','approved') ORDER BY id"
         ).fetchall()
@@ -119,6 +172,12 @@ class ReviewRouter:
         )
 
     async def deliver(self, row):
+        if not await self.still_open(row):
+            return
+        current = self.storage.get(row["id"])
+        if current["version"] != row["version"] or current["status"] != "draft":
+            return
+        row = current
         if len(row["text"]) > 850:
             for i in range(0, len(row["text"]), 3500):
                 await self.send(
@@ -133,12 +192,16 @@ class ReviewRouter:
 
     async def generate(self, row, actor=None):
         async with self.lock:
+            if no_text(UploadReviewsAi.model_validate_json(row["payload"])):
+                self.storage.update(row, status="skipped", flags="ПРОПУСК")
+                return
             data = UploadReviewsAi.model_validate_json(row["payload"])
             answer = await self.agent.run(
                 data,
                 str(uuid4()),
-                self.storage.recent(),
+                self.storage.recent(row["id"]),
                 row["draft"] or "",
+                owner_context=row["owner_context"],
                 positives=self.storage.recent_positive(row["id"]),
             )
             flags = list(answer.flags)
@@ -150,6 +213,8 @@ class ReviewRouter:
                 row,
                 status="draft",
                 draft=answer.reply,
+                question_for_owner=answer.question_for_owner,
+                drafted_at=now(),
                 flags=", ".join(flags),
                 errors=", ".join(answer.errors),
                 **({"action": "again", "actor": actor} if actor else {}),
@@ -158,6 +223,34 @@ class ReviewRouter:
                 attempts=0,
             ):
                 await self.deliver(self.storage.get(row["id"]))
+
+    async def owner_reply(self, row, message):
+        user = message.from_user.id
+        fact = " ".join(message.text.split())
+        if not fact:
+            return
+        question = " ".join(row["question_for_owner"].split())
+        entry = f"Вопрос: {question}\nОтвет: {fact}\n"
+        with self.storage.db.transaction():
+            if not self.storage.update(
+                row,
+                status="new",
+                message_id=None,
+                question_for_owner=None,
+                owner_context=row["owner_context"] + entry,
+                actor=user,
+                action="again",
+                attempts=0,
+            ):
+                return
+            with FACTS_PATH.open("a", encoding="utf-8") as file:
+                file.write(f"\n## {now().date()} · #{row['id']} · {row['platform']}\n\n{entry}\n")
+        try:
+            await self.generate(self.storage.get(row["id"]), user)
+        except Exception:
+            await self.send(
+                f"#{row['id']} Факт записан. Повторю подготовку карточки при следующем сборе."
+            )
 
     async def edit(self, message):
         if message.sender_chat or not await self.allowed(message.chat.id, message.from_user):
@@ -183,7 +276,18 @@ class ReviewRouter:
             ).fetchone()
         if not row:
             return
+        if row["question_for_owner"] and not match:
+            try:
+                await self.owner_reply(row, message)
+            except OSError:
+                await self.send(
+                    "Факт не записан. Проверьте права на context/learned_facts.md и повторите ответ."
+                )
+            return
         text = normalize_brand(message.text.strip())
+        if unsupported(text):
+            await self.send("Уберите незаполненные места и обещания уточнить ответ у поддержки.")
+            return
         if has_foreign(text):
             await self.send("Иероглифы запрещены. Исправьте текст и повторите правку.")
             return
@@ -191,7 +295,12 @@ class ReviewRouter:
             await self.send("Для правки нужно от 2 до 2000 символов.")
             return
         if self.storage.update(
-            row, final=text, message_id=None, action="edit", actor=message.from_user.id
+            row,
+            final=text,
+            question_for_owner=None,
+            message_id=None,
+            action="edit",
+            actor=message.from_user.id,
         ):
             await self.deliver(self.storage.get(row["id"]))
 
@@ -257,10 +366,20 @@ class ReviewRouter:
     async def publish(self, row, user_id):
         uid = row["id"]
         text = normalize_brand(row["final"] or row["draft"])
-        if not text.strip() or has_foreign(text):
+        if blocked(row, text):
+            await self.send(
+                f"#{uid} Ответ требует исправления или уточнения. Публикация заблокирована."
+            )
             return
         api = self.apis[row["platform"]]
         data = UploadReviewsAi.model_validate_json(row["payload"])
+        if no_text(data):
+            return
+        if repeated(data, text, self.storage.recent(uid), self.storage.recent_positive(uid)):
+            await self.send(
+                f"#{uid} Повтор в ответе. Пришлите исправленный текст в ответ на карточку."
+            )
+            return
         if data.chat_only or (data.platform == "Ozon" and delayed({"id": data.external_id})):
             await self.send(f"#{uid} 🔴 написать покупателю в чат")
             return

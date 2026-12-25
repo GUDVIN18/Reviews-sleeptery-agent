@@ -29,25 +29,72 @@ def route(data, answer):
 
 
 def ending(text):
-    return re.split(r"(?<=[.!?])\s+", text.strip().lower())[-1]
+    cleaned = re.sub(r"[^\w]+$", "", text.lower().replace("ё", "е"))
+    sentence = re.split(r"[.!?…]+\s+|\n+", cleaned)[-1]
+    return " ".join(re.findall(r"\w+", sentence))
 
 
-def autocheck(data, reply, rules, recent, positives=()):
+def repeated(data, reply, recent, positives):
+    issues = []
+    last = ending(reply)
+    if last and last in [ending(t) for t in recent[-10:]]:
+        issues.append("повтор концовки")
+    if data.rating not in (4, 5):
+        return issues
+    for pattern in (
+        r"2[,.]9\s*(?:грамм|г\b)",
+        r"с(?:яд|ел)\w* как родн",
+        r"пусть радует вас обоих",
+        "промокод",
+        r"выступ\w* датчик",
+        r"72\s*(?:час|ч\b)",
+        r"матов\w+ корпус|корпус матов",
+        r"в своей стихии",
+    ):
+        match = re.search(pattern, reply, re.I)
+        if match and any(re.search(pattern, t, re.I) for t in positives[-5:]):
+            issues.append("повтор детали: " + match.group())
+    return issues
+
+
+def no_text(data):
+    return data.kind == "отзыв" and not data.text.strip(" \t\r\n\u200b\ufeff\xa0")
+
+
+def unsupported(text):
+    return bool(
+        re.search(
+            r"уточн\w* (?:у |в )?(?:техническ|техподдерж|поддержк|команд|специалист)|верн[еуё]\w* с ответом|\[[^\]]+\]",
+            text,
+            re.I,
+        )
+    )
+
+
+def clean_reply(data, answer):
+    text = normalize_brand(answer.reply)
+    if re.search(
+        r"брак|неисправ|покрыти|облез|не работа|сломал|поломк|не заряж",
+        " ".join([data.text, text, answer.category, *answer.flags]),
+        re.I,
+    ):
+        text = re.sub(
+            r"[\U0001F000-\U0001FAFF\u2600-\u27bf\ufe0f\u200d]|[:;=]-?[()]+", "", text
+        ).strip()
+    return text
+
+
+def autocheck(data, reply, rules, recent, positives=None):
     if not reply:
         return []
+    if positives is None:
+        positives = recent
     reply = normalize_brand(reply)
     errors = []
     if has_foreign(reply):
         errors.append("чужие символы")
 
-    for detail in (
-        r"2[,.]9\s*(?:грамм|г\b)",
-        "сядет как родное",
-        "пусть радует вас обоих",
-        "промокод",
-    ):
-        if re.search(detail, reply, re.I) and any(re.search(detail, t, re.I) for t in recent[-4:]):
-            errors.append("повтор детали: " + re.search(detail, reply, re.I).group())
+    errors.extend(repeated(data, reply, recent, positives))
     if (
         data.kind == "отзыв"
         and re.search("промокод", reply, re.I)
@@ -96,8 +143,7 @@ def autocheck(data, reply, rules, recent, positives=()):
     limit = reply_limit(data)
     if len(reply) > limit:
         errors.append(f"длина более {limit}")
-    if ending(reply) in [ending(t) for t in recent[-10:]]:
-        errors.append("повтор концовки")
+
     return errors
 
 

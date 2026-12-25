@@ -115,6 +115,7 @@ class Scheduler:
                     exc,
                     f"{name} #{row['id']}: 3 ошибки подряд." if attempts == 3 else "",
                 )
+        await self.service.reconcile()
         await self.expiry()
 
     async def expiry(self):
