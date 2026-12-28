@@ -226,10 +226,14 @@ class ReviewTests(IsolatedAsyncioTestCase):
         from app.reviews_ai.resources.marketplace_api import YandexAPI
 
         api = YandexAPI(None)
-        api.post = AsyncMock(return_value={"result": {"comments": []}})
+        api.post = AsyncMock(
+            return_value={"result": {"feedbacks": [{"feedbackId": 477455598, "commentCount": 0}]}}
+        )
         self.item.external_id = "477455598"
         self.assertTrue(await api.unanswered(self.item))
-        api.post.return_value = {"result": {"comments": [{"author": {"type": "BUSINESS"}}]}}
+        api.post.return_value = {
+            "result": {"feedbacks": [{"feedbackId": 477455598, "statistics": {"commentsCount": 1}}]}
+        }
         self.assertFalse(await api.unanswered(self.item))
 
     async def test_shortening(self):
@@ -283,7 +287,8 @@ class ReviewTests(IsolatedAsyncioTestCase):
         await self.service.deliver(self.db.get(1))
         self.assertEqual(self.db.get(1)["status"], "closed")
         self.bot.send_message.assert_not_awaited()
-        self.bot.edit_message_reply_markup.assert_awaited_once()
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertIn("отвечено вручную", self.bot.edit_message_text.await_args.args[0])
 
     async def test_owner(self):
         from pathlib import Path
@@ -361,3 +366,84 @@ class ReviewTests(IsolatedAsyncioTestCase):
             reply="Здравствуйте! 😢 Поможем.", flags=["БРАК"], category="other", confidence=1
         )
         self.assertNotIn("😢", clean_reply(self.item, answer))
+
+    def test_brand_113(self):
+        rules = SkillsManager().pack["autocheck"]
+        for text, expected in [
+            ("В море можно плавать.", True),
+            ("В соленой воде кольцо снимаем.", False),
+            ("В море можно. В душе снимите.", True),
+            ("Советы Sleep.AI входят в подписку.", True),
+            ("Советы Sleep.AI бесплатны и доступны без подписки.", False),
+            ("На iPhone ролики недоступны.", True),
+            ("Ролики работают на iPhone.", True),
+            ("На iPhone ролики не работают.", False),
+        ]:
+            self.assertEqual(bool(autocheck(self.item, text, rules, [])), expected, text)
+
+    async def test_cancelled_before_llm(self):
+        from app.reviews_ai.resources.exceptions import MarketplaceError
+        from app.reviews_ai.resources.marketplace_api import OzonAPI
+
+        api = OzonAPI(None)
+        api.post = AsyncMock(side_effect=[MarketplaceError(404), {"order_status": "CANCELLED"}])
+        self.service.apis["Ozon"] = api
+        self.service.agent = AsyncMock()
+        await self.service.generate(self.db.get(1))
+        self.service.agent.run.assert_not_awaited()
+        self.assertEqual(self.db.get(1)["close_reason"], "скрыт")
+        self.assertEqual(self.db.get(1)["status"], "closed")
+
+    async def test_visibility_and_chat(self):
+        from app.reviews_ai.resources.marketplace_api import OzonAPI
+
+        api = OzonAPI(None)
+        api.post = AsyncMock(
+            return_value={"visibility": "HIDDEN", "cancelReason": "ORDER_CANCELLED"}
+        )
+        self.assertFalse(await api.unanswered(self.item))
+        api.post.return_value = {"publish_delayed_info": {"days": 3}, "is_commentable": False}
+        self.service.apis["Ozon"] = api
+        await self.service.publish(self.db.get(1), 20)
+        row = self.db.get(1)
+        self.assertTrue(UploadReviewsAi.model_validate_json(row["payload"]).chat_only)
+        self.assertEqual(row["status"], "new")
+        self.assertNotIn("publish:", str(card(row)[1]))
+
+    async def test_pending_answer(self):
+        from app.reviews_ai.resources.marketplace_api import OzonAPI
+
+        api = OzonAPI(None)
+        self.item.kind = "вопрос"
+        api.post = AsyncMock(
+            side_effect=[
+                {"status": "VIEWED", "answers_count": 0},
+                {"answers": [], "on_moderation": True},
+            ]
+        )
+        self.assertFalse(await api.unanswered(self.item))
+        self.assertEqual(api.post.await_args.args[0], "/api/v1/answer-list")
+
+    async def test_old_questions(self):
+        from datetime import timedelta
+
+        from app.reviews_ai.resources.marketplace_api import YandexAPI
+        from app.reviews_ai.resources.storage import now
+
+        api = YandexAPI(None)
+        date = now() - timedelta(days=33)
+        question = {
+            "questionIdentifiers": {"id": 12, "offerId": "sku"},
+            "createdAt": date.isoformat(),
+            "text": "Есть размер?",
+        }
+        api.post = AsyncMock(
+            side_effect=[
+                {"result": {"questions": []}},
+                {"result": {"questions": [question]}},
+                {"result": {"answers": []}},
+            ]
+        )
+        api.product = AsyncMock(return_value="Кольцо")
+        data = [i async for i in api.collect("вопрос", date)]
+        self.assertEqual(data[0].external_id, "12")

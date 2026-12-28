@@ -26,8 +26,18 @@ class Scheduler:
         name = platform + " " + kind
         source = self.storage.source(name)
         start = now()
+        since = source["since"]
+        history = (
+            platform == "ЯМ"
+            and kind == "вопрос"
+            and not self.db.execute(
+                "SELECT 1 FROM notices WHERE name='yam-questions-v113'"
+            ).fetchone()
+        )
+        if history:
+            since = min(since, start - timedelta(days=1120))
         try:
-            async for item in self.service.apis[platform].collect(kind, source["since"]):
+            async for item in self.service.apis[platform].collect(kind, since):
                 self.storage.add(item)
         except Exception as exc:
             self.db.execute("UPDATE sources SET failures=failures+1 WHERE name=%s", (name,))
@@ -37,6 +47,10 @@ class Scheduler:
                 f"{name}: 3 ошибки сбора подряд." if source["failures"] == 2 else "",
             )
             return
+        if history:
+            self.db.execute(
+                "INSERT INTO notices VALUES('yam-questions-v113') ON CONFLICT DO NOTHING"
+            )
         # Перекрытие на случай задержки модерации.
         since = max(source["since"], start - timedelta(hours=24))
         self.db.execute(
@@ -86,6 +100,7 @@ class Scheduler:
         self.db.execute("INSERT INTO notices VALUES('dec-2026-v17') ON CONFLICT DO NOTHING")
 
     async def hourly(self):
+        await self.service.reconcile()
         try:
             await self.recover_december()
         except Exception as exc:
@@ -115,7 +130,6 @@ class Scheduler:
                     exc,
                     f"{name} #{row['id']}: 3 ошибки подряд." if attempts == 3 else "",
                 )
-        await self.service.reconcile()
         await self.expiry()
 
     async def expiry(self):
@@ -131,6 +145,7 @@ class Scheduler:
             self.db.execute("INSERT INTO notices VALUES(%s) ON CONFLICT DO NOTHING", (key,))
 
     async def daily(self):
+        await self.service.reconcile()
         yesterday = now().date() - timedelta(days=1)
         stats = self.db.execute(
             """SELECT count(*) FILTER(WHERE date::timestamptz::date=%s) AS new,

@@ -54,7 +54,9 @@ def card(row):
         title = "🔴 написать покупателю в чат"
     elif has_foreign(reply):
         title = "🔴 Публикация заблокирована. Исправьте иероглифы"
-    label = "Финальный текст" if row["final"] else "Черновик"
+    label = (
+        "Текст для чата" if item.chat_only else "Финальный текст" if row["final"] else "Черновик"
+    )
     text = f"{title}\n{item.platform} · {stars} {item.kind} #{row['id']} · {item.date[:10]}\n{item.product[:220]}\n«{(item.text[:850] + '…' if len(item.text) > 850 else item.text)}»{media}\n—\n{label}:\n«{reply}»\nФлаги: {flags[:250]}"
 
     if row["question_for_owner"]:
@@ -110,21 +112,38 @@ class ReviewRouter:
             getattr(member, "is_member", False)
         )
 
-    async def still_open(self, row):
+    async def still_open(self, row, *, generating=False):
         data = UploadReviewsAi.model_validate_json(row["payload"])
         if no_text(data):
             self.storage.update(row, status="skipped", flags="ПРОПУСК")
             return False
+        previous = data.chat_only
         if not await self.apis[data.platform].unanswered(data):
-            if self.storage.update(row, status="closed") and row["message_id"]:
+            reason = data.close_reason or "отвечено вручную"
+            if self.storage.update(row, status="closed", close_reason=reason) and row["message_id"]:
                 try:
-                    await self.bot.edit_message_reply_markup(
-                        chat_id=CHAT, message_id=row["message_id"], reply_markup=None
+                    await self.bot.edit_message_text(
+                        f"#{row['id']} · {reason}",
+                        chat_id=CHAT,
+                        message_id=row["message_id"],
+                        reply_markup=None,
                     )
                 except Exception:
-                    log.warning("Не удалось убрать кнопки #{}", row["id"])
+                    await self.send(f"#{row['id']} · {reason}")
             return False
-        if data.chat_only and not UploadReviewsAi.model_validate_json(row["payload"]).chat_only:
+        if data.chat_only and not previous:
+            if not generating and row["status"] == "draft":
+                if self.storage.update(
+                    row, status="new", payload=data.model_dump_json(), message_id=None, final=None
+                ):
+                    if row["message_id"]:
+                        await self.bot.edit_message_text(
+                            f"#{row['id']} 🔴 написать покупателю в чат. Готовлю текст.",
+                            chat_id=CHAT,
+                            message_id=row["message_id"],
+                            reply_markup=None,
+                        )
+                return False
             self.storage.db.execute(
                 "UPDATE items SET payload=%s WHERE id=%s AND version=%s",
                 (data.model_dump_json(), row["id"], row["version"]),
@@ -133,22 +152,28 @@ class ReviewRouter:
 
     async def reconcile(self):
         rows = self.storage.db.execute(
-            "SELECT * FROM items WHERE status='draft' AND message_id IS NOT NULL ORDER BY id"
+            "SELECT * FROM items WHERE status IN ('new','draft','error') ORDER BY id"
         ).fetchall()
+        failed = set()
         for row in rows:
             try:
                 await self.still_open(row)
             except Exception as exc:
+                failed.add(row["id"])
                 log.warning("Проверка #{}: {}", row["id"], type(exc).__name__)
+        return failed
 
     async def waiting(self, message):
         if not await self.allowed(message.chat.id, message.from_user):
             return
-        await self.reconcile()
+        failed = await self.reconcile()
         rows = self.storage.db.execute(
             "SELECT * FROM items WHERE status IN ('draft','error','new','approved') ORDER BY id"
         ).fetchall()
-        if not rows:
+        if failed:
+            await self.send("Не удалось проверить: " + ", ".join(f"#{i}" for i in sorted(failed)))
+            rows = [row for row in rows if row["id"] not in failed]
+        if not rows and not failed:
             await self.send("Нет ожидающих обращений.")
         for row in rows:
             await self.send(
@@ -192,9 +217,12 @@ class ReviewRouter:
 
     async def generate(self, row, actor=None):
         async with self.lock:
-            if no_text(UploadReviewsAi.model_validate_json(row["payload"])):
-                self.storage.update(row, status="skipped", flags="ПРОПУСК")
+            if not await self.still_open(row, generating=True):
                 return
+            current = self.storage.get(row["id"])
+            if current["version"] != row["version"] or current["status"] != row["status"]:
+                return
+            row = current
             data = UploadReviewsAi.model_validate_json(row["payload"])
             answer = await self.agent.run(
                 data,
@@ -365,6 +393,16 @@ class ReviewRouter:
 
     async def publish(self, row, user_id):
         uid = row["id"]
+        try:
+            if not await self.still_open(row):
+                return
+        except Exception as exc:
+            await self.report(
+                row["platform"],
+                exc,
+                f"#{uid} Не удалось проверить статус. Повторите одобрение позже.",
+            )
+            return
         text = normalize_brand(row["final"] or row["draft"])
         if blocked(row, text):
             await self.send(
@@ -382,29 +420,6 @@ class ReviewRouter:
             return
         if data.chat_only or (data.platform == "Ozon" and delayed({"id": data.external_id})):
             await self.send(f"#{uid} 🔴 написать покупателю в чат")
-            return
-        try:
-            pending = await api.unanswered(data)
-            if data.chat_only:
-                if self.storage.update(
-                    row, payload=data.model_dump_json(), flags="написать покупателю в чат"
-                ):
-                    current = self.storage.get(uid)
-                    body, keyboard = card(current)
-                    await self.bot.edit_message_text(
-                        body, chat_id=CHAT, message_id=row["message_id"], reply_markup=keyboard
-                    )
-                return
-        except Exception as exc:
-            await self.report(
-                row["platform"],
-                exc,
-                f"#{uid} Не удалось проверить статус. Повторите одобрение позже.",
-            )
-            return
-        if not pending:
-            if self.storage.update(row, status="skipped"):
-                await self.send(f"#{uid} Ответ уже есть или обращение закрыто.")
             return
         if row["status"] != "draft" or not self.storage.update(
             row,

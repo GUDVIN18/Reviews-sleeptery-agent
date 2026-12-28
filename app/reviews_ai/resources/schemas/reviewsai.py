@@ -14,6 +14,7 @@ class UploadReviewsAi(BaseModel):
     date: str
     media: bool = False
     chat_only: bool = False
+    close_reason: str = ""
 
 
 class ReviewsAiAgentResponse(BaseModel):

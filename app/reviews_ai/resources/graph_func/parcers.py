@@ -105,7 +105,24 @@ def autocheck(data, reply, rules, recent, positives=None):
     for rule in rules:
         pattern = rule["regex"]
         name = rule["name"]
-        if not pattern:
+        if name in ("море", "советы в подписке", "ролики на iPhone"):
+            exceptions = {
+                "море": r"сним|снять|нельзя",
+                "советы в подписке": "бесплатн",
+                "ролики на iPhone": r"\bне\b",
+            }
+            phrases = re.split(
+                r"[.!?;\n]+", reply.replace("Sleep.AI", "SleepAI").lower().replace("ё", "е")
+            )
+            if name == "ролики на iPhone":
+                pattern += r"|ролик[^.!?]{0,60}(?:iphone|айфон|ios)"
+            if any(
+                re.search(pattern, t, re.I) and not re.search(exceptions[name], t, re.I)
+                for t in phrases
+            ):
+                errors.append(name + " → " + rule["action"])
+            continue
+        if not pattern or pattern == "—":
             continue
         if name in ("SleepAI", "чужие символы"):
             continue

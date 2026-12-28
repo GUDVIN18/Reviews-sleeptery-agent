@@ -37,7 +37,7 @@ class Storage:
                     ADD COLUMN IF NOT EXISTS acted_at TIMESTAMPTZ,
                     ADD COLUMN IF NOT EXISTS question_for_owner TEXT,
                     ADD COLUMN IF NOT EXISTS owner_context TEXT NOT NULL DEFAULT '',
-                    ADD COLUMN IF NOT EXISTS drafted_at TIMESTAMPTZ;
+                    ADD COLUMN IF NOT EXISTS drafted_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS close_reason TEXT;
                 UPDATE items SET status='skipped', flags='ПРОПУСК',version=version+1
                     WHERE kind='отзыв' AND status IN ('new','draft') AND text !~ '[^[:space:]]';
                 CREATE TABLE IF NOT EXISTS sources(

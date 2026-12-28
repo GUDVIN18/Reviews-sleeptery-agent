@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import ClassVar
 
 from app.include.config import config
@@ -31,7 +31,7 @@ class MarketplaceAPI:
 
 def delayed(row):
     # Подтверждённые вручную ограничения, которые Seller API не возвращает.
-    return row.get("publish_delayed_info") is not None or row.get("id") in {
+    return bool(row.get("publish_delayed_info")) or row.get("id") in {
         "01a2a1de-28c9-7eb9-9274-4d78b1e7ca78",
     }
 
@@ -55,36 +55,73 @@ class OzonAPI(MarketplaceAPI):
             self.products[sku] = rows[0]["name"] + " · " + rows[0]["offer_id"]
         return self.products[sku]
 
+    async def detail(self, path, body, fallback):
+        # Публичный Seller API может не поддерживать методы личного кабинета.
+        if not hasattr(self, "unsupported"):
+            self.unsupported = set()
+        if path not in self.unsupported:
+            try:
+                raw = await self.post(path, body)
+                return raw.get("result", raw)
+            except MarketplaceError as e:
+                if e.status != 404:
+                    raise
+                self.unsupported.add(path)
+        return await self.post(fallback, body)
+
     async def unanswered(self, item):
+        item.close_reason = "отвечено вручную"
         if item.kind == "вопрос":
             info = await self.post("/v1/question/info", {"question_id": item.external_id})
-            if info["status"] == "PROCESSED":
+            if info.get("on_moderation"):
                 return False
-            if not info["answers_count"]:
-                return True
-            result = await self.post(
-                "/v1/question/answer/list",
+            result = await self.detail(
+                "/api/v1/answer-list",
                 {"question_id": item.external_id, "sku": item.sku},
+                "/v1/question/answer/list",
             )
-            return not result["answers"]
-        info = await self.post("/v1/review/info", {"review_id": item.external_id})
-        item.chat_only = item.chat_only or delayed(info)
-        if item.chat_only:
-            return True
-        if info["status"] == "PROCESSED":
-            return False
-        for offset in range(0, info["comments_amount"], 100):
-            page = await self.post(
-                "/v1/review/comment/list",
-                {
-                    "review_id": item.external_id,
-                    "limit": 100,
-                    "offset": offset,
-                    "sort_dir": "DESC",
-                },
-            )
-            if any(row["is_owner"] for row in page["comments"]):
+            if result.get("on_moderation") or result["answers"]:
                 return False
+            if info["status"] == "PROCESSED":
+                item.close_reason = "закрыт на площадке"
+                return False
+            return True
+        info = await self.detail(
+            "/api/v2/review/detail", {"review_id": item.external_id}, "/v1/review/info"
+        )
+        visibility = str(info.get("visibility", "")).lower()
+        reason = str(info.get("cancelReason") or info.get("order_status", "")).lower()
+        if (
+            visibility in {"false", "hidden", "invisible", "not_visible", "скрыт", "0"}
+            or "скрыт" in visibility
+            or any(t in reason for t in ("cancel", "refus", "declin", "отказ", "отмен"))
+        ):
+            item.close_reason = "скрыт"
+            return False
+        count = int(info.get("comments_count", info.get("comments_amount", 0)))
+        for offset in range(0, count, 100):
+            page = await self.detail(
+                "/api/v2/review/comment/list",
+                {"review_id": item.external_id, "limit": 100, "offset": offset, "sort_dir": "DESC"},
+                "/v1/review/comment/list",
+            )
+            if any(c["is_owner"] for c in page["comments"]):
+                return False
+        if info.get("status") == "PROCESSED":
+            item.close_reason = "закрыт на площадке"
+            return False
+        item.chat_only = item.chat_only or delayed(info) or info.get("is_commentable") is False
+        if not any(
+            k in info
+            for k in (
+                "visibility",
+                "status",
+                "order_status",
+                "is_commentable",
+                "publish_delayed_info",
+            )
+        ):
+            raise ValueError("Нет статуса отзыва")
         return True
 
     async def collect(self, kind, since):
@@ -117,13 +154,7 @@ class OzonAPI(MarketplaceAPI):
                     text=row["text"],
                     media=bool(row.get("photos_amount") or row.get("videos_amount")),
                 )
-                if review and not item.chat_only and not row.get("comments_amount"):
-                    info = await self.post("/v1/review/info", {"review_id": item.external_id})
-                    item.chat_only = delayed(info)
-                if not (
-                    row.get("comments_amount") or row.get("answers_count")
-                ) or await self.unanswered(item):
-                    yield item
+                yield item
             if not page["has_next"]:
                 return
             if not page["last_id"] or body.get("last_id") == page["last_id"]:
@@ -163,33 +194,47 @@ class YandexAPI(MarketplaceAPI):
                 self.products[offer["offerId"]] = offer["name"] + " · " + offer["offerId"]
         return self.products.get(sku, sku or "Артикул не указан")
 
+    @staticmethod
+    def comment_count(row):
+        for source in (row, row.get("statistics") or {}):
+            for field in ("commentCount", "commentsCount"):
+                if field in source:
+                    return int(source[field])
+        raise ValueError("Нет счетчика комментариев ЯМ")
+
     async def collect(self, kind, since):
         review = kind == "отзыв"
-        body = (
-            {"reactionStatus": "ALL", "dateTimeFrom": since.isoformat()}
-            if review
-            else {"needAnswer": False, "dateFrom": str(since.date())}
-        )
-        params = {}
-        while True:
-            page = (await self.post(self.feedback if review else self.questions, body, **params))[
-                "result"
-            ]
-            for row in page["feedbacks" if review else "questions"]:
-                if datetime.fromisoformat(row["createdAt"]) < since:
-                    continue
-                uid = row["feedbackId"] if review else row["questionIdentifiers"]["id"]
-                if (
-                    not review or row["statistics"]["commentsCount"] or not row["needReaction"]
-                ) and await self.has_answer(uid, review):
-                    continue
-                yield await self.make_item(row, kind)
-            token = page.get("paging", {}).get("nextPageToken")
-            if not token:
-                return
-            if params.get("page_token") == token:
-                raise ValueError("cursor")
-            params["page_token"] = token
+        end = datetime.now(since.tzinfo).date()
+        while end >= since.date():
+            start = max(since.date(), end - timedelta(days=27))
+            body = (
+                {"reactionStatus": "ALL", "dateTimeFrom": since.isoformat()}
+                if review
+                else {"needAnswer": False, "dateFrom": str(start), "dateTo": str(end)}
+            )
+            params = {}
+            while True:
+                page = (
+                    await self.post(self.feedback if review else self.questions, body, **params)
+                )["result"]
+                for row in page["feedbacks" if review else "questions"]:
+                    if datetime.fromisoformat(row["createdAt"]) < since:
+                        continue
+                    if review:
+                        if self.comment_count(row) > 0:
+                            continue
+                    elif await self.has_answer(row["questionIdentifiers"]["id"], False):
+                        continue
+                    yield await self.make_item(row, kind)
+                token = page.get("paging", {}).get("nextPageToken")
+                if not token:
+                    break
+                if token == params.get("page_token"):
+                    raise ValueError("cursor")
+                params["page_token"] = token
+            if review:
+                break
+            end = start - timedelta(days=1)
 
     async def make_item(self, row, kind):
         review = kind == "отзыв"
@@ -216,15 +261,19 @@ class YandexAPI(MarketplaceAPI):
         )
 
     async def has_answer(self, uid, review):
-        path = self.feedback + "/comments" if review else self.questions + "/answers"
+        if review:
+            rows = (await self.post(self.feedback, {"feedbackIds": [int(uid)]}))["result"][
+                "feedbacks"
+            ]
+            row = next((x for x in rows if str(x["feedbackId"]) == str(uid)), None)
+            if row is None:
+                raise ValueError("Отзыв ЯМ не найден")
+            return self.comment_count(row) > 0
+        path = self.questions + "/answers"
         params = {}
         while True:
-            result = (
-                await self.post(
-                    path, {"feedbackId" if review else "questionId": int(uid)}, **params
-                )
-            )["result"]
-            for entry in result["comments" if review else "answers"]:
+            result = (await self.post(path, {"questionId": int(uid)}, **params))["result"]
+            for entry in result["answers"]:
                 author = (entry.get("author") or {}).get("type")
                 if author == "BUSINESS" or entry.get("canModify"):
                     return True
